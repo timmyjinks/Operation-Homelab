@@ -1,0 +1,206 @@
+# AI experiments world: a separate offline-mode Pumpkin server (LAN only, no playit).
+# Mineflayer bots only speak up to 1.21.11, so they connect through ViaProxy, which
+# translates to Pumpkin's 26.4.1 protocol. Players join Pumpkin directly.
+#
+#   bot on a LAN machine (1.21.11) -> viaproxy-lan:25568 -> pumpkin-ai:25565 (26.4.1)
+#   player (26.4.1)                 -> pumpkin-ai-lan:25565
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pumpkin-ai
+---
+# Seed config, copied only on first start. Pumpkin merges in defaults and rewrites the file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pumpkin-ai-seed
+  namespace: pumpkin-ai
+data:
+  pumpkin.toml: |
+    default_gamemode = "Survival"
+
+    [networking.java]
+    online_mode = false
+    motd = "Pumpkin AI Lab"
+
+    # ViaProxy's emulation of 26.4's compression handshake desyncs with Pumpkin's
+    # (packets arrive with shifted ids). LAN only, so just turn compression off.
+    [networking.java.compression]
+    enabled = false
+
+    [networking.bedrock]
+    enabled = false
+
+    [update_checker]
+    enabled = false
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pumpkin-ai
+  namespace: pumpkin-ai
+  labels:
+    app: pumpkin-ai
+spec:
+  serviceName: pumpkin-ai
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pumpkin-ai
+  template:
+    metadata:
+      labels:
+        app: pumpkin-ai
+    spec:
+      initContainers:
+        - name: seed-config
+          image: busybox:1.36
+          command: ["sh", "-c", "[ -f /pumpkin/pumpkin.toml ] || cp /seed/pumpkin.toml /pumpkin/pumpkin.toml"]
+          securityContext:
+            runAsUser: 2613
+            runAsGroup: 2613
+          volumeMounts:
+            - name: data
+              mountPath: /pumpkin
+            - name: seed
+              mountPath: /seed
+      containers:
+        - name: pumpkin
+          # Pinned: ViaProxy has to support whatever protocol this build speaks (26.4.1 / 779).
+          image: ghcr.io/pumpkin-mc/pumpkin@sha256:97aa785481173de74942bd58d5629e1f8687cd46eff8a1848d51a386007d1127
+          stdin: true
+          tty: true
+          ports:
+            - name: java
+              containerPort: 25565
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              memory: "2Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /pumpkin
+      volumes:
+        - name: seed
+          configMap:
+            name: pumpkin-ai-seed
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pumpkin-ai
+  namespace: pumpkin-ai
+spec:
+  type: ClusterIP
+  selector:
+    app: pumpkin-ai
+  ports:
+    - name: java
+      port: 25565
+      targetPort: 25565
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pumpkin-ai-lan
+  namespace: pumpkin-ai
+spec:
+  type: LoadBalancer
+  selector:
+    app: pumpkin-ai
+  ports:
+    - name: java
+      port: 25565
+      targetPort: 25565
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: viaproxy
+  namespace: pumpkin-ai
+  labels:
+    app: viaproxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: viaproxy
+  template:
+    metadata:
+      labels:
+        app: viaproxy
+    spec:
+      containers:
+        - name: viaproxy
+          image: ghcr.io/viaversion/viaproxy@sha256:29e37903f62fa1b1f0253859372926859613b7321ac25e7a8ae9435b8b760680
+          command: ["java", "-jar", "/app/ViaProxy.jar"]
+          args:
+            - cli
+            - --bind-address
+            - 0.0.0.0:25568
+            - --backend-address
+            - pumpkin-ai.pumpkin-ai.svc.cluster.local:25565
+            - --backend-version
+            - "26.4.1"
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=75"
+          ports:
+            - name: minecraft
+              containerPort: 25568
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "256Mi"
+            limits:
+              memory: "768Mi"
+          volumeMounts:
+            - name: run
+              mountPath: /app/run
+      volumes:
+        - name: run
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: viaproxy
+  namespace: pumpkin-ai
+spec:
+  type: ClusterIP
+  selector:
+    app: viaproxy
+  ports:
+    - name: minecraft
+      port: 25568
+      targetPort: 25568
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: viaproxy-lan
+  namespace: pumpkin-ai
+spec:
+  type: LoadBalancer
+  selector:
+    app: viaproxy
+  ports:
+    - name: minecraft
+      port: 25568
+      targetPort: 25568
+      protocol: TCP

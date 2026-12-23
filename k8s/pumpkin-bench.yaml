@@ -1,0 +1,128 @@
+# Benchmark world: a throwaway offline-mode Pumpkin server (LAN only, no playit) for
+# load testing with BotMark (https://github.com/Pumpkin-MC/BotMark).
+#
+#   ./botmark --ip <pumpkin-bench-lan ip>:25565 --count 50
+#   ./botmark --ip <pumpkin-bench-lan ip>:19132 --bedrock --count 50
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pumpkin-bench
+---
+# Seed config, copied only on first start. Pumpkin merges in defaults and rewrites the file,
+# so later edits here need to be made to /pumpkin/pumpkin.toml on the PVC too.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pumpkin-bench-seed
+  namespace: pumpkin-bench
+data:
+  pumpkin.toml: |
+    default_gamemode = "Survival"
+
+    # BotMark simulates offline-mode clients.
+    [networking.java]
+    online_mode = false
+    encryption = false
+    motd = "Pumpkin Bench"
+
+    [networking.bedrock]
+    enabled = true
+    online_mode = false
+
+    # 1000 bots chatting every ~200ms would trip these and get kicked.
+    [networking.java.packet_limiter]
+    enabled = false
+
+    [networking.bedrock.packet_limiter]
+    enabled = false
+
+    [chat.anti_spam]
+    enabled = false
+
+    [update_checker]
+    enabled = false
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pumpkin-bench
+  namespace: pumpkin-bench
+  labels:
+    app: pumpkin-bench
+spec:
+  serviceName: pumpkin-bench
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pumpkin-bench
+  template:
+    metadata:
+      labels:
+        app: pumpkin-bench
+    spec:
+      initContainers:
+        - name: seed-config
+          image: busybox:1.36
+          command: ["sh", "-c", "[ -f /pumpkin/pumpkin.toml ] || cp /seed/pumpkin.toml /pumpkin/pumpkin.toml"]
+          securityContext:
+            runAsUser: 2613
+            runAsGroup: 2613
+          volumeMounts:
+            - name: data
+              mountPath: /pumpkin
+            - name: seed
+              mountPath: /seed
+      containers:
+        - name: pumpkin
+          # Pinned: BotMark 1.1.0 is built against Pumpkin cd9e98c (Java 26.3 / 777, Bedrock 1.26.51 / 2193).
+          # Bump together with BotMark. A newer world can't be opened by an older build, so wipe the PVC on downgrade.
+          image: ghcr.io/pumpkin-mc/pumpkin@sha256:51e294e8dd74331f8c555b7c7fe897792b4460f73d8a999435776cf8b8ec68b2
+          stdin: true
+          tty: true
+          ports:
+            - name: java
+              containerPort: 25565
+              protocol: TCP
+            - name: bedrock
+              containerPort: 19132
+              protocol: UDP
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              memory: "4Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /pumpkin
+      volumes:
+        - name: seed
+          configMap:
+            name: pumpkin-bench-seed
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pumpkin-bench-lan
+  namespace: pumpkin-bench
+spec:
+  type: LoadBalancer
+  selector:
+    app: pumpkin-bench
+  ports:
+    - name: java
+      port: 25565
+      targetPort: 25565
+      protocol: TCP
+    - name: bedrock
+      port: 19132
+      targetPort: 19132
+      protocol: UDP
